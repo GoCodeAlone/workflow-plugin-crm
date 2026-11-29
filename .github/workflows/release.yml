@@ -14,14 +14,23 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
-          go-version-file: go.mod
+          go-version: '1.27.4'
       - name: Install wfctl v0.63.2
+        shell: bash
         run: |
-          mkdir -p "${RUNNER_TEMP}/wfctl-bin"
+          set -euo pipefail
+          umask 077
+          work_dir=$(mktemp -d "${RUNNER_TEMP}/wfctl-download.XXXXXX")
+          trap 'rm -rf -- "$work_dir"' EXIT
           curl -sSfL -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            -o "${RUNNER_TEMP}/wfctl-bin/wfctl" \
+            -o "$work_dir/wfctl" \
             "https://github.com/GoCodeAlone/workflow/releases/download/v0.63.2/wfctl-linux-amd64"
-          chmod +x "${RUNNER_TEMP}/wfctl-bin/wfctl"
+          # Official v0.63.2 release asset 428416734 (GitHub SHA-256 digest).
+          printf '%s  %s\n' \
+            '046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0' \
+            "$work_dir/wfctl" | shasum -a 256 -c -
+          mkdir -p "${RUNNER_TEMP}/wfctl-bin"
+          install -m 0755 "$work_dir/wfctl" "${RUNNER_TEMP}/wfctl-bin/wfctl"
       - name: Validate plugin contract for publish (pre-build)
         run: "${{ runner.temp }}/wfctl-bin/wfctl plugin validate-contract --for-publish --tag ${{ github.ref_name }} ."
       - uses: goreleaser/goreleaser-action@v7
@@ -33,15 +42,17 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # workflow#765: runtime truth-check via plugin verify-capabilities.
       - name: Verify capabilities (runtime truth-check)
+        shell: bash
         run: |
+          set -euo pipefail
           RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-          BIN=$(jq -r --arg arch "$RUNNER_ARCH" \
-            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and (.name|startswith("workflow-plugin-crm")))] | .[0].path // ""' \
+          BIN=$(jq -er --arg arch "$RUNNER_ARCH" \
+            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and (.name|startswith("workflow-plugin-crm")))]
+             | if length == 1 then .[0].path else error("Expected exactly one matching Linux binary") end' \
             dist/artifacts.json)
-          if [ -z "$BIN" ] || [ "$BIN" = "null" ]; then
-            echo "::warning::No matching linux/$RUNNER_ARCH binary in dist/artifacts.json; skipping verify-capabilities"
-            jq '.[] | {name, type, goos, goarch, path}' dist/artifacts.json
-            exit 0
+          if [ ! -f "$BIN" ] || [ ! -s "$BIN" ] || [ ! -x "$BIN" ]; then
+            echo "::error::Expected a nonempty executable linux/$RUNNER_ARCH binary: $BIN"
+            exit 1
           fi
           "${{ runner.temp }}/wfctl-bin/wfctl" plugin verify-capabilities --binary "$BIN" .
       - name: Verify shipped plugin.json carries tag (post-build)
