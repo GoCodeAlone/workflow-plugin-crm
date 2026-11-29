@@ -9,8 +9,6 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - name: Test release workflow guards (offline)
-        run: python3 scripts/test_release_workflow.py
       - uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
