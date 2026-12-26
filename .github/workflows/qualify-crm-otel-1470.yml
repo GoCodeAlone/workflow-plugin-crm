@@ -205,7 +205,23 @@ jobs:
             printf 'Removed selected public module paths (bounded):\n' >&2
             head -30 "$scratch/removed" >&2
           fi
-          test ! -s "$scratch/removed"
+          if test -s "$scratch/removed"; then
+            # The sole reviewed removal is the graph-only optional helper
+            # formerly required by grpc-gateway v2.29.0. Published v2.30.0
+            # drops it; never permit a direct/recorded or additional removal.
+            printf '%s\n' github.com/antihax/optional | cmp -s - "$scratch/removed"
+            grep -Fx 'github.com/antihax/optional v1.0.0' "$out/baseline.list"
+            grep -Fx 'github.com/grpc-ecosystem/grpc-gateway/v2 v2.29.0' "$out/baseline.list"
+            grep -Fx 'github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0' "$out/candidate.list"
+            grep -Fx 'github.com/grpc-ecosystem/grpc-gateway/v2@v2.29.0 github.com/antihax/optional@v1.0.0' "$out/baseline.graph"
+            grep -Fx 'github.com/grpc-ecosystem/grpc-gateway/v2@v2.30.0 github.com/go-openapi/runtime@v0.33.0' "$out/candidate.graph"
+            for f in baseline candidate; do
+              jq -e 'all(.Require[]; .Path != "github.com/antihax/optional")' "$out/$f.requirements.json" >/dev/null
+              if grep -Eq '^github.com/antihax/optional[[:space:]]' "$out/$f.go.sum"; then exit 1; else test "$?" -eq 1; fi
+            done
+            if grep -Eq '^github.com/antihax/optional[[:space:]]' "$out/candidate.list"; then exit 1; else test "$?" -eq 1; fi
+            printf 'Exact reviewed gateway graph-only optional removal accepted\n'
+          fi
           mark manifest-requirement-delta
           # Manifest requirement changes must use the very same exact selected closure, not merely an allowed name.
           jq -er --slurpfile base "$out/baseline.requirements.json" '
