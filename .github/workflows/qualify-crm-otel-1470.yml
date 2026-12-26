@@ -193,19 +193,33 @@ jobs:
             head -30 "$scratch/refused" >&2
             exit 1
           fi
+          mark selected-count
+          printf 'Selected module change count: %s\n' "$(wc -l < "$out/selected-changes.txt")"
           test "$(wc -l < "$out/selected-changes.txt")" -le 48
+          mark selected-path-retention
           # A formerly selected module disappearing is not silently accepted.
           cut -d' ' -f1 "$scratch/baseline.sorted" | LC_ALL=C sort -u > "$scratch/baseline.paths"
           cut -d' ' -f1 "$scratch/candidate.sorted" | LC_ALL=C sort -u > "$scratch/candidate.paths"
           LC_ALL=C comm -23 "$scratch/baseline.paths" "$scratch/candidate.paths" > "$scratch/removed"
+          if test -s "$scratch/removed"; then
+            printf 'Removed selected public module paths (bounded):\n' >&2
+            head -30 "$scratch/removed" >&2
+          fi
           test ! -s "$scratch/removed"
+          mark manifest-requirement-delta
           # Manifest requirement changes must use the very same exact selected closure, not merely an allowed name.
           jq -er --slurpfile base "$out/baseline.requirements.json" '
             ($base[0].Require | map({key:.Path,value:.}) | from_entries) as $old |
             .Require[] | select($old[.Path] != .) | "\(.Path) \(.Version)"
           ' "$out/candidate.requirements.json" | LC_ALL=C sort -u > "$scratch/require-changes"
+          mark manifest-selected-closure
           LC_ALL=C comm -23 "$scratch/require-changes" "$out/selected-changes.txt" > "$scratch/refused-require"
+          if test -s "$scratch/refused-require"; then
+            printf 'Manifest requirements not in exact selected changes (bounded public paths):\n' >&2
+            head -30 "$scratch/refused-require" >&2
+          fi
           test ! -s "$scratch/refused-require"
+          mark selected-closure-storage-bound
           bounded
           mark otel-origin
           : > "$out/otel-origin.jsonl"
