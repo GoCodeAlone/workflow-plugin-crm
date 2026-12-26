@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -273,7 +274,7 @@ func newFixture(t *testing.T) *fixture {
 	f.env = []string{
 		"PATH=" + helpers + string(os.PathListSeparator) + os.Getenv("PATH"), "HOME=" + root, "TMPDIR=" + root, "RUNNER_TEMP=" + f.runner, "LC_ALL=C",
 		"CRM_RELEASE_HELPER=" + helperMarker, "CRM_RELEASE_FIXTURE_ROOT=" + root, "FIXTURE_LOG=" + filepath.Join(root, "invocation.json"),
-		"FIXTURE_MODE=success", "FIXTURE_ARCH=x86_64", "FIXTURE_EXIT=0", "REAL_CHMOD=" + tools["chmod"], "REAL_INSTALL=" + tools["install"],
+		"FIXTURE_MODE=success", "FIXTURE_ARCH=x86_64", "FIXTURE_EXIT=0", "VERIFIED_LINUX_AMD64=", "VERIFIED_LINUX_ARM64=", "REAL_CHMOD=" + tools["chmod"], "REAL_INSTALL=" + tools["install"],
 	}
 	return f
 }
@@ -420,7 +421,7 @@ func TestDownloadIntegrity(t *testing.T) {
 }
 
 func TestCapabilityValidation(t *testing.T) {
-	for _, name := range []string{"valid_amd64", "valid_arm64", "empty_inventory", "wrong_architecture", "missing_inventory", "malformed_inventory", "missing_binary", "empty_binary", "nonexecutable_binary", "directory_binary", "null_path", "ambiguous_binary", "verifier_failure"} {
+	for _, name := range []string{"valid_amd64", "valid_arm64", "empty_inventory", "wrong_architecture", "missing_inventory", "malformed_inventory", "missing_binary", "empty_binary", "nonexecutable_binary", "directory_binary", "null_path", "ambiguous_binary", "verifier_failure", "verified_path_mismatch_amd64", "verified_path_mismatch_arm64", "wrong_build_id", "wrong_name"} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
 			binary := filepath.Join(f.cwd, "dist", "linux fixture", "workflow-plugin-crm")
@@ -441,11 +442,28 @@ func TestCapabilityValidation(t *testing.T) {
 			} else if name != "missing_binary" {
 				f.write(binary, data, mode)
 			}
-			entry := map[string]any{"name": "workflow-plugin-crm", "type": "Binary", "goos": "linux", "goarch": "amd64", "path": binary}
-			if name == "valid_arm64" || name == "wrong_architecture" {
+			entry := map[string]any{"name": "workflow-plugin-crm", "type": "Binary", "goos": "linux", "goarch": "amd64", "path": binary, "extra": map[string]string{"ID": "workflow-plugin-crm"}}
+			peer := filepath.Join(f.cwd, "dist", "peer fixture")
+			f.write(peer, []byte("inert peer artifact\n"), 0700)
+			amd64Path, arm64Path := binary, peer
+			if name == "valid_arm64" || name == "verified_path_mismatch_arm64" {
+				amd64Path, arm64Path = arm64Path, amd64Path
+			}
+			if name == "verified_path_mismatch_amd64" || name == "verified_path_mismatch_arm64" {
+				amd64Path, arm64Path = arm64Path, amd64Path
+			}
+			f.setenv("VERIFIED_LINUX_AMD64", amd64Path)
+			f.setenv("VERIFIED_LINUX_ARM64", arm64Path)
+			if name == "wrong_build_id" {
+				entry["extra"] = map[string]string{"ID": "other"}
+			}
+			if name == "wrong_name" {
+				entry["name"] = "workflow-plugin-crm-helper"
+			}
+			if name == "valid_arm64" || name == "wrong_architecture" || name == "verified_path_mismatch_arm64" {
 				entry["goarch"] = "arm64"
 			}
-			if name == "valid_arm64" {
+			if name == "valid_arm64" || name == "verified_path_mismatch_arm64" {
 				f.setenv("FIXTURE_ARCH", "aarch64")
 			}
 			if name == "null_path" {
@@ -506,7 +524,12 @@ func TestProductionAssetPin(t *testing.T) {
 
 func TestReleaseGo(t *testing.T) {
 	step := releaseStep(t, "      - uses: actions/setup-go@v6")
-	unique(t, step, "          go-version: '1.27.4'")
+	unique(t, step, "          go-version: '1.27.5'")
+	unique(t, releaseJob(t), "      GOTOOLCHAIN: local")
+	guard := runStep(t, "Verify exact Go toolchain")
+	if !strings.Contains(guard, `observed=$(go env GOVERSION)`) || !strings.Contains(guard, `test "$observed" = "go1.27.5"`) {
+		t.Fatal("exact release compiler identity gate is missing")
+	}
 	for _, line := range step {
 		if strings.Contains(line, "go-version-file:") {
 			t.Fatal("release toolchain is not pinned")
@@ -520,7 +543,7 @@ func TestGuardGating(t *testing.T) {
 			t.Fatal("release ignores failures")
 		}
 	}
-	for _, name := range []string{"Install wfctl v0.63.2", "Verify capabilities (runtime truth-check)"} {
+	for _, name := range []string{"Verify exact Go toolchain", "Install wfctl v0.63.2", "Verify all release binary Go toolchains", "Verify capabilities (runtime truth-check)"} {
 		step := releaseStep(t, "      - name: "+name)
 		unique(t, step, "        shell: bash")
 		for _, line := range step {
@@ -529,6 +552,11 @@ func TestGuardGating(t *testing.T) {
 			}
 		}
 	}
+	toolchains := releaseStep(t, "      - name: Verify all release binary Go toolchains")
+	unique(t, toolchains, "        id: verify_toolchains")
+	capability := releaseStep(t, "      - name: Verify capabilities (runtime truth-check)")
+	unique(t, capability, "          VERIFIED_LINUX_AMD64: ${{ steps.verify_toolchains.outputs.linux_amd64 }}")
+	unique(t, capability, "          VERIFIED_LINUX_ARM64: ${{ steps.verify_toolchains.outputs.linux_arm64 }}")
 	publish := releaseStep(t, "      - name: Publish GitHub release")
 	unique(t, publish, "        if: ${{ success() }}")
 	for _, line := range publish {
@@ -541,9 +569,11 @@ func TestGuardGating(t *testing.T) {
 func TestReleasePhaseOrder(t *testing.T) {
 	job, last := releaseJob(t), -1
 	for _, marker := range []string{
+		"      - name: Verify exact Go toolchain",
 		"      - name: Install wfctl v0.63.2",
 		"      - name: Validate plugin contract for publish (pre-build)",
 		"      - uses: goreleaser/goreleaser-action@v7",
+		"      - name: Verify all release binary Go toolchains",
 		"      - name: Verify capabilities (runtime truth-check)",
 		"      - name: Verify shipped plugin.json carries tag (post-build)",
 		"      - name: Publish GitHub release",
@@ -553,5 +583,159 @@ func TestReleasePhaseOrder(t *testing.T) {
 			t.Fatal("release phases reordered")
 		}
 		last = index
+	}
+}
+
+func TestReleaseToolchainArtifactSelection(t *testing.T) {
+	// The hosted release job runs on Linux with Bash mapfile. Preserve the
+	// independent Darwin-compatible native capability tests above.
+	if runtime.GOOS != "linux" {
+		t.Skip("Ubuntu release-artifact shell fixture requires Linux Bash")
+	}
+	run := runStep(t, "Verify all release binary Go toolchains")
+	for _, tool := range []string{"bash", "jq", "realpath", "awk"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			if os.Getenv("GITHUB_ACTIONS") == "true" {
+				t.Fatalf("required fixture tool %s: %v", tool, err)
+			}
+			t.Skipf("fixture requires %s", tool)
+		}
+	}
+	const id = "workflow-plugin-crm"
+	for _, name := range []string{"valid", "nonbinary", "extra-binary", "missing", "duplicate-path", "wrong-id", "wrong-name", "wrong-basename", "wrong-version", "swapped-platform", "missing-goos", "duplicate-goarch", "wrong-module", "malformed-inventory", "object-inventory", "traversal", "symlink", "empty"} {
+		t.Run(name, func(t *testing.T) {
+			work := t.TempDir()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.Mkdir(filepath.Join(work, "bin"), 0700))
+			must(os.WriteFile(filepath.Join(work, "bin", "go"), []byte("#!/bin/sh\n[ \"$#\" = 3 ] && [ \"$1\" = version ] && [ \"$2\" = -m ] || exit 9\ncat \"$3\"\n"), 0700))
+			var rows []map[string]any
+			var paths []string
+			for _, goos := range []string{"linux", "darwin", "windows"} {
+				for _, arch := range []string{"amd64", "arm64"} {
+					filename := id
+					if goos == "windows" {
+						filename += ".exe"
+					}
+					path := "dist/" + goos + "_" + arch + "/" + filename
+					paths = append(paths, path)
+					must(os.MkdirAll(filepath.Join(work, filepath.Dir(path)), 0700))
+					metadata := fmt.Sprintf("%s: go1.27.5\n\tpath\tgithub.com/GoCodeAlone/%s/cmd/%s\n\tbuild\tGOOS=%s\n\tbuild\tGOARCH=%s\n", path, id, id, goos, arch)
+					if len(rows) == 0 {
+						switch name {
+						case "wrong-version":
+							metadata = strings.Replace(metadata, "go1.27.5", "go1.27.4", 1)
+						case "swapped-platform":
+							metadata = strings.Replace(metadata, "GOOS=linux", "GOOS=darwin", 1)
+						case "missing-goos":
+							metadata = strings.Replace(metadata, "\tbuild\tGOOS=linux\n", "", 1)
+						case "duplicate-goarch":
+							metadata += "\tbuild\tGOARCH=amd64\n"
+						case "wrong-module":
+							metadata = strings.Replace(metadata, "/cmd/"+id, "/cmd/other", 1)
+						case "empty":
+							metadata = ""
+						}
+					}
+					must(os.WriteFile(filepath.Join(work, path), []byte(metadata), 0600))
+					rows = append(rows, map[string]any{"type": "Binary", "goos": goos, "goarch": arch, "name": filename, "path": path, "extra": map[string]string{"ID": id}})
+				}
+			}
+			switch name {
+			case "nonbinary":
+				rows = append(rows, map[string]any{"type": "Archive"})
+			case "extra-binary":
+				rows = append(rows, map[string]any{"type": "Binary", "extra": map[string]string{"ID": "other"}})
+			case "missing":
+				rows = rows[:5]
+			case "duplicate-path":
+				rows[5]["path"] = paths[0]
+			case "wrong-id":
+				rows[0]["extra"] = map[string]string{"ID": "other"}
+			case "wrong-name":
+				path := "dist/windows_arm64/" + id
+				rows[5]["name"], rows[5]["path"] = id, path
+				must(os.WriteFile(filepath.Join(work, path), []byte(fmt.Sprintf("%s: go1.27.5\n\tpath\tgithub.com/GoCodeAlone/%s/cmd/%s\n\tbuild\tGOOS=windows\n\tbuild\tGOARCH=arm64\n", path, id, id)), 0600))
+			case "wrong-basename", "traversal", "symlink":
+				// Every bad path has readable, nonempty, otherwise matching build
+				// metadata; refusal must be attributable to path custody.
+				path, backing := paths[0], paths[0]
+				switch name {
+				case "wrong-basename":
+					path = "dist/linux_amd64/other"
+					backing = path
+				case "traversal":
+					path = "dist/../" + id
+					backing = path
+				case "symlink":
+					backing = "dist/linux_amd64/backing"
+					must(os.Remove(filepath.Join(work, path)))
+				}
+				rows[0]["path"] = path
+				metadata := fmt.Sprintf("%s: go1.27.5\n\tpath\tgithub.com/GoCodeAlone/%s/cmd/%s\n\tbuild\tGOOS=linux\n\tbuild\tGOARCH=amd64\n", path, id, id)
+				must(os.WriteFile(filepath.Join(work, backing), []byte(metadata), 0600))
+				if name == "symlink" {
+					must(os.Symlink(filepath.Join(work, backing), filepath.Join(work, path)))
+				}
+				// Ensure the exact alias is readable and no unrelated metadata
+				// defect would make this control falsely pass.
+				got, err := os.ReadFile(filepath.Join(work, path))
+				must(err)
+				if string(got) != metadata {
+					t.Fatal("path fixture metadata differs")
+				}
+			}
+			encoded, err := json.Marshal(rows)
+			must(err)
+			switch name {
+			case "malformed-inventory":
+				encoded = []byte("{")
+			case "object-inventory":
+				object := make(map[string]map[string]any)
+				for i, row := range rows {
+					object[fmt.Sprint(i)] = row
+				}
+				encoded, err = json.Marshal(object)
+				must(err)
+			}
+			must(os.WriteFile(filepath.Join(work, "dist/artifacts.json"), encoded, 0600))
+			output := filepath.Join(work, "github-output")
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, "bash", "--noprofile", "--norc", "-ec", run)
+			cmd.Dir = work
+			cmd.WaitDelay = time.Second
+			cmd.Env = []string{"PATH=" + filepath.Join(work, "bin") + ":" + os.Getenv("PATH"), "LC_ALL=C", "GITHUB_OUTPUT=" + output}
+			got, err := cmd.CombinedOutput()
+			if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
+				t.Fatal("fixture deadline or output completion uncertain", ctx.Err(), err)
+			}
+			var exitErr *exec.ExitError
+			if err != nil && !errors.As(err, &exitErr) {
+				t.Fatalf("fixture command failed to execute: %v", err)
+			}
+			if name == "valid" || name == "nonbinary" {
+				if err != nil {
+					t.Fatalf("valid inventory rejected: %v %s", err, got)
+				}
+				data, err := os.ReadFile(output)
+				must(err)
+				want := "linux_amd64=" + paths[0] + "\nlinux_arm64=" + paths[1] + "\n"
+				if string(data) != want {
+					t.Fatalf("wrong custody output %q", data)
+				}
+			} else {
+				if err == nil {
+					t.Fatal("invalid inventory accepted")
+				}
+				if _, err := os.Stat(output); !os.IsNotExist(err) {
+					t.Fatalf("invalid inventory emitted custody output: %v", err)
+				}
+			}
+		})
 	}
 }
