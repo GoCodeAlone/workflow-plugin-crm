@@ -1,0 +1,254 @@
+# Temporary qualification only. Do not merge or release this workflow.
+name: Qualify CRM OpenTelemetry dependency metadata (temporary)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, converted_to_draft]
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    if: >-
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'qualification/crm-otel-1470-metadata' &&
+      github.event.pull_request.base.sha == '1fbb86b232fa306fb685aa1ed8f8c9f0df7b0238'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: 1fbb86b232fa306fb685aa1ed8f8c9f0df7b0238
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Resolve and verify exact OTel target
+        env:
+          BASE: 1fbb86b232fa306fb685aa1ed8f8c9f0df7b0238
+          TREE: ef412158ee32d84aa614ce0a5e38d053e0d5f93e
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          GOTOOLCHAIN: local
+          GOENV: off
+          GOAUTH: off
+          GOWORK: off
+          GOFLAGS: ''
+          GOPROXY: https://proxy.golang.org
+          GOSUMDB: sum.golang.org
+          GOPRIVATE: ''
+          GONOPROXY: none
+          GONOSUMDB: none
+          GOVCS: '*:off'
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage=preflight
+          test "$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')" -ge 8388608
+          mark() { stage="$1"; printf 'QUALIFICATION_STAGE %s\n' "$stage"; }
+          trap 'rc=$?; printf "::error::qualification refused stage=%s rc=%s\n" "$stage" "$rc" >&2; exit "$rc"' ERR
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$GITHUB_REPOSITORY" = GoCodeAlone/workflow-plugin-crm
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$GITHUB_HEAD_REF" = qualification/crm-otel-1470-metadata
+          [[ "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$BASE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          test "$(git hash-object go.mod)" = 26a80dbc5ba5d4c69f6369da3cddd3acbb7d78df
+          test "$(git hash-object go.sum)" = f1cfcf94ba744493a0345918fb19bb062115c5fe
+          test "$(go version)" = 'go version go1.27.5 linux/amd64'
+          scratch=$(mktemp -d "$RUNNER_TEMP/crm-otel.XXXXXXXX")
+          out="$RUNNER_TEMP/crm-otel-receipt"
+          test ! -e "$out"
+          mkdir "$out" "$scratch/baseline" "$scratch/candidate" "$scratch/modcache" "$scratch/gocache" "$scratch/gotmp"
+          bounded() { test "$(du -sk "$scratch" | cut -f1)" -le 2097152; }
+          export GOMODCACHE="$scratch/modcache" GOCACHE="$scratch/gocache" GOTMPDIR="$scratch/gotmp"
+          git archive "$BASE" | tar -x -C "$scratch/baseline"
+          git archive "$BASE" | tar -x -C "$scratch/candidate"
+          cp go.mod "$out/baseline.go.mod"
+          cp go.sum "$out/baseline.go.sum"
+          # Frozen target modules; never run go get -u or evaluate a moving version.
+          cat > "$out/otel-pins.txt" <<'PINS'
+          go.opentelemetry.io/otel h1:j7ALJ/zgkS7Z6aeJW09p8VC9804bC+PpeTfCD4XPnOM= h1:8wS9O2qfXrYrzp6hIF/HOYJJf/wIhFPhR2xLuP+iXQU=
+          go.opentelemetry.io/otel/metric h1:4PptaldXx3Eat1XjMZ68pPJEs5wrhlemctZE9a3UdWY= h1:ADGSXxRrXM6bjbvLo535EstVFlPpPYZm4LBKixjDHwU=
+          go.opentelemetry.io/otel/trace h1:JOjX/Oci8K94QHddo+bbfya/Ai/nf6/dt9ZfrFNWSrM= h1:jNaSLa2PZEYFG6fRjJABAu+bw4FS08uDmPg28lTghu0=
+          go.opentelemetry.io/otel/sdk h1:zWXEr4j2lFefG87TU6Yg8a7ngfohIKFZHKp0Hf5hC6I= h1:VUc24kiOeoGsxG8G9ULx3fWKvB7jMhnGE8Oi607lgR0=
+          go.opentelemetry.io/otel/exporters/otlp/otlptrace h1:julhjPeUH/q/7hinbSdDdqt5h7Zw9YWmRlWRhI0jd54= h1:Ao2mz688LH/tFf0yMAenidq6k2YNSx6SIY2q6jDACck=
+          go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp h1:aXZXsZ012wOgVkqaiQv+Z/d8V0xKjmg70F6m4CE94lc= h1:ziu1gUIJhAaxM3EV1e3Ralk5AAyL1UOYz3lJJ4VSI38=
+          go.opentelemetry.io/otel/log h1:cOTS1CcLbSQeZKanGJ+0JpF/+t4PELi3O3bbl2lqCcI= h1:9byitSQ5pLC6PpqwGXjqdMKya6ZTswHRZh2vvXT33nw=
+          go.opentelemetry.io/otel/sdk/metric h1:lfISg2j93VT6yqdk9OfUaZmw/GfcZqCCV3jdXtsPnKw= h1:ypLp+mW1Nt2x+Szt3b5/i1syodyts49lMOwxpDI3VGw=
+          PINS
+          cd "$scratch/baseline"
+          mark baseline-graph
+          go mod edit -json > "$out/baseline.requirements.json"
+          go mod graph > "$out/baseline.graph"
+          go list -mod=readonly -m all > "$out/baseline.list"
+          cmp "$out/baseline.go.mod" go.mod
+          cmp "$out/baseline.go.sum" go.sum
+          grep -Fx 'google.golang.org/grpc v1.84.1' "$out/baseline.list"
+          for p in 'go.opentelemetry.io/otel v1.44.0' 'go.opentelemetry.io/otel/metric v1.44.0' 'go.opentelemetry.io/otel/sdk v1.44.0' 'go.opentelemetry.io/otel/trace v1.44.0' 'go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.43.0' 'go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.43.0'; do grep -Fx "$p" "$out/baseline.list"; done
+          bounded
+          cd "$scratch/candidate"
+          mark exact-input
+          for m in go.opentelemetry.io/otel go.opentelemetry.io/otel/metric go.opentelemetry.io/otel/trace go.opentelemetry.io/otel/sdk go.opentelemetry.io/otel/exporters/otlp/otlptrace go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp; do
+            go mod edit -require="$m@v1.47.0"
+          done
+          cp go.mod "$out/input.go.mod"
+          go mod edit -json > "$out/input.requirements.json"
+          mark tidy-first
+          go mod tidy
+          bounded
+          cp go.mod "$out/candidate.go.mod"
+          cp go.sum "$out/candidate.go.sum"
+          mark tidy-second
+          go mod tidy -diff
+          bounded
+          cmp "$out/candidate.go.mod" go.mod
+          cmp "$out/candidate.go.sum" go.sum
+          mark candidate-graph
+          go mod graph > "$out/candidate.graph"
+          go list -mod=readonly -m all > "$out/candidate.list"
+          go list -mod=readonly -deps ./... > "$out/candidate.packages"
+          test -s "$out/candidate.packages"
+          go mod verify
+          bounded
+          cmp "$out/candidate.go.mod" go.mod
+          cmp "$out/candidate.go.sum" go.sum
+          go mod edit -json > "$out/candidate.requirements.json"
+          mark requirements-contract
+          jq -e --slurpfile base "$out/baseline.requirements.json" '
+            .Module == $base[0].Module and .Go == "1.26.4" and
+            (. | del(.Require)) == ($base[0] | del(.Require)) and
+            ([.Require[] | select(.Indirect != true)] | sort_by(.Path)) ==
+              ([$base[0].Require[] | select(.Indirect != true)] | sort_by(.Path))
+          ' "$out/candidate.requirements.json" >/dev/null
+          grep -Fx 'github.com/GoCodeAlone/workflow v0.64.0' "$out/candidate.list"
+          grep -Fx 'github.com/GoCodeAlone/workflow-plugin-salesforce v0.2.6' "$out/candidate.list"
+          grep -Fx 'google.golang.org/grpc v1.84.1' "$out/candidate.list"
+          mark selected-closure
+          # Explicit version allowlist derived from the reviewed target and
+          # its immediate published manifests. No path-prefix authorization.
+          cat > "$out/allowed-changes.txt" <<'ALLOWED'
+          go.opentelemetry.io/otel v1.47.0
+          go.opentelemetry.io/otel/metric v1.47.0
+          go.opentelemetry.io/otel/trace v1.47.0
+          go.opentelemetry.io/otel/sdk v1.47.0
+          go.opentelemetry.io/otel/exporters/otlp/otlptrace v1.47.0
+          go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp v1.47.0
+          go.opentelemetry.io/otel/log v1.47.0
+          go.opentelemetry.io/otel/sdk/metric v1.47.0
+          go.opentelemetry.io/otel/metric/x v0.69.0
+          go.opentelemetry.io/proto/otlp v1.11.0
+          github.com/go-logr/logr v1.4.4
+          google.golang.org/protobuf v1.36.12
+          google.golang.org/genproto/googleapis/api v0.0.0-20260928230214-8a89bd6388cc
+          google.golang.org/genproto/googleapis/rpc v0.0.0-20260928230214-8a89bd6388cc
+          github.com/grpc-ecosystem/grpc-gateway/v2 v2.30.0
+          go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp v0.70.0
+          go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.70.0
+          go.opentelemetry.io/otel/exporters/stdout/stdouttrace v1.45.0
+          github.com/stretchr/testify v1.12.1
+          go.yaml.in/yaml/v3 v3.0.5
+          github.com/go-openapi/errors v0.22.8
+          github.com/go-openapi/runtime v0.33.0
+          github.com/go-openapi/strfmt v0.27.0
+          github.com/go-openapi/swag v0.28.0
+          github.com/go-openapi/validate v0.26.1
+          github.com/oapi-codegen/runtime v1.6.0
+          github.com/rogpeppe/fastuuid v1.2.0
+          github.com/apapsch/go-jsonmerge/v2 v2.0.0
+          github.com/go-openapi/analysis v0.25.5
+          github.com/go-openapi/jsonpointer v1.0.0
+          github.com/go-openapi/jsonreference v0.21.0
+          github.com/go-openapi/loads v0.25.0
+          github.com/go-openapi/runtime/server-middleware v0.30.0
+          github.com/go-openapi/spec v0.22.9
+          github.com/go-openapi/swag/cmdutils v0.28.0
+          github.com/go-openapi/swag/conv v0.28.0
+          github.com/go-openapi/swag/fileutils v0.28.0
+          github.com/go-openapi/swag/jsonutils v0.28.0
+          github.com/go-openapi/swag/loading v0.28.0
+          github.com/go-openapi/swag/mangling v0.28.0
+          github.com/go-openapi/swag/netutils v0.28.0
+          github.com/go-openapi/swag/pools v0.28.0
+          github.com/go-openapi/swag/stringutils v0.28.0
+          github.com/go-openapi/swag/typeutils v0.28.0
+          github.com/go-openapi/swag/yamlutils v0.28.0
+          github.com/go-viper/mapstructure/v2 v2.5.0
+          github.com/oklog/ulid/v2 v2.1.1
+          ALLOWED
+          for which in baseline candidate; do
+            awk 'NR == 1 {if (NF != 1 || $1 != "github.com/GoCodeAlone/workflow-plugin-crm") exit 1; next} NF != 2 || $2 !~ /^v[0-9]/ || seen[$1]++ {exit 1} {print}' "$out/$which.list" |
+              LC_ALL=C sort > "$scratch/$which.sorted"
+          done
+          LC_ALL=C comm -13 "$scratch/baseline.sorted" "$scratch/candidate.sorted" > "$out/selected-changes.txt"
+          LC_ALL=C sort -u "$out/allowed-changes.txt" > "$scratch/allowed.sorted"
+          LC_ALL=C comm -23 "$out/selected-changes.txt" "$scratch/allowed.sorted" > "$scratch/refused"
+          if test -s "$scratch/refused"; then
+            printf 'Unexpected selected module changes (bounded public paths):\n' >&2
+            head -30 "$scratch/refused" >&2
+            exit 1
+          fi
+          test "$(wc -l < "$out/selected-changes.txt")" -le 48
+          # A formerly selected module disappearing is not silently accepted.
+          cut -d' ' -f1 "$scratch/baseline.sorted" | LC_ALL=C sort -u > "$scratch/baseline.paths"
+          cut -d' ' -f1 "$scratch/candidate.sorted" | LC_ALL=C sort -u > "$scratch/candidate.paths"
+          LC_ALL=C comm -23 "$scratch/baseline.paths" "$scratch/candidate.paths" > "$scratch/removed"
+          test ! -s "$scratch/removed"
+          # Manifest requirement changes must use the very same exact selected closure, not merely an allowed name.
+          jq -er --slurpfile base "$out/baseline.requirements.json" '
+            ($base[0].Require | map({key:.Path,value:.}) | from_entries) as $old |
+            .Require[] | select($old[.Path] != .) | "\(.Path) \(.Version)"
+          ' "$out/candidate.requirements.json" | LC_ALL=C sort -u > "$scratch/require-changes"
+          LC_ALL=C comm -23 "$scratch/require-changes" "$out/selected-changes.txt" > "$scratch/refused-require"
+          test ! -s "$scratch/refused-require"
+          bounded
+          mark otel-origin
+          : > "$out/otel-origin.jsonl"
+          while read -r m sum modsum; do
+            grep -Fx "$m v1.47.0" "$out/candidate.list"
+            subdir=${m#go.opentelemetry.io/otel}
+            subdir=${subdir#/}
+            ref="refs/tags/${subdir:+$subdir/}v1.47.0"
+            go mod download -json "$m@v1.47.0" |
+              jq -ce --arg m "$m" --arg sum "$sum" --arg modsum "$modsum" --arg ref "$ref" --arg subdir "$subdir" '
+                {Path,Version,Sum,GoModSum,Origin} |
+                select(.Path == $m and .Version == "v1.47.0" and .Sum == $sum and .GoModSum == $modsum and
+                  .Origin.VCS == "git" and .Origin.URL == "https://github.com/open-telemetry/opentelemetry-go" and
+                  .Origin.Hash == "66cfc9520e205b7d450183532772401bc2b6674c" and
+                  .Origin.Ref == $ref and (.Origin.Subdir // "") == $subdir)
+              ' >> "$out/otel-origin.jsonl"
+          done < "$out/otel-pins.txt"
+          test "$(wc -l < "$out/otel-origin.jsonl")" -eq 8
+          bounded
+          cmp "$out/candidate.go.mod" go.mod
+          cmp "$out/candidate.go.sum" go.sum
+          # Verify source custody across both copies after restoring exact input module files.
+          cp "$out/baseline.go.mod" go.mod
+          cp "$out/baseline.go.sum" go.sum
+          diff -qr "$scratch/baseline" "$scratch/candidate"
+          mark receipt
+          cd "$out"
+          for f in go.mod go.sum; do
+            rc=0
+            diff -u --label "baseline/$f" --label "candidate/$f" "baseline.$f" "candidate.$f" > "$f.diff" || rc=$?
+            test "$rc" -eq 1
+          done
+          printf 'base=%s\ntree=%s\npr_head=%s\nworkflow_sha=%s\nrun=%s\nattempt=%s\ngo=1.27.5\n' \
+            "$BASE" "$TREE" "$PR_HEAD" "$WORKFLOW_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" > receipt.txt
+          sha256sum otel-pins.txt baseline.go.mod baseline.go.sum baseline.requirements.json baseline.graph baseline.list \
+            input.go.mod input.requirements.json candidate.go.mod candidate.go.sum candidate.graph candidate.list \
+            candidate.packages candidate.requirements.json allowed-changes.txt selected-changes.txt otel-origin.jsonl \
+            go.mod.diff go.sum.diff receipt.txt > checksums.txt
+          test "$(du -sk . | cut -f1)" -le 4096
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 21
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: crm-otel-metadata-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/crm-otel-receipt/
+          if-no-files-found: error
+          retention-days: 3
