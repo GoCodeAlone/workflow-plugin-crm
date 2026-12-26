@@ -8,13 +8,21 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: local
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
       - uses: actions/setup-go@v6
         with:
-          go-version: '1.27.4'
+          go-version: '1.27.5'
+      - name: Verify exact Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          observed=$(go env GOVERSION)
+          test "$observed" = "go1.27.5"
       - name: Install wfctl v0.63.2
         shell: bash
         run: |
@@ -40,16 +48,74 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify all release binary Go toolchains
+        id: verify_toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          id=workflow-plugin-crm
+          rows=$(jq -er --arg id "$id" '
+            if type != "array" then error("expected artifact inventory array") else . end |
+            [.[] | select(.type == "Binary")] as $bins |
+            if ($bins | length) == 6 and
+              ([$bins[] | [.goos, .goarch] | join("/")] | sort) ==
+                ["darwin/amd64", "darwin/arm64", "linux/amd64", "linux/arm64", "windows/amd64", "windows/arm64"] and
+              ([$bins[].path] | unique | length) == 6 and
+              all($bins[]; .extra.ID == $id and
+                .name == ($id + (if .goos == "windows" then ".exe" else "" end)) and
+                (.path | type == "string" and test("^dist/[A-Za-z0-9._/-]+$") and
+                  (split("/") | all(.[]; . != "" and . != "." and . != ".."))) and
+                (.path | split("/") | last) == .name)
+            then $bins[] | [.path, .goos, .goarch] | @tsv
+            else error("expected exactly six matching release binaries") end
+          ' dist/artifacts.json)
+          mapfile -t binaries <<< "$rows"
+          test "${#binaries[@]}" -eq 6
+          linux_amd64='' linux_arm64=''
+          for row in "${binaries[@]}"; do
+            IFS=$'\t' read -r binary os arch <<< "$row"
+            test -f "$binary"
+            test -s "$binary"
+            test ! -L "$binary"
+            resolved=$(realpath -- "$binary")
+            test "$resolved" = "$(pwd -P)/$binary"
+            metadata=$(go version -m "$binary")
+            test "${metadata%%$'\n'*}" = "$binary: go1.27.5"
+            awk -F '\t' -v os="$os" -v arch="$arch" -v module="github.com/GoCodeAlone/$id/cmd/$id" '
+              $2 == "path" { p++; if (NF == 3 && $3 == module) pv++ }
+              $2 == "build" && $3 ~ /^GOOS=/ { o++; if (NF == 3 && $3 == "GOOS=" os) ov++ }
+              $2 == "build" && $3 ~ /^GOARCH=/ { a++; if (NF == 3 && $3 == "GOARCH=" arch) av++ }
+              END { exit !(p == 1 && pv == 1 && o == 1 && ov == 1 && a == 1 && av == 1) }
+            ' <<< "$metadata"
+            case "$os/$arch" in
+              linux/amd64) linux_amd64=$binary ;;
+              linux/arm64) linux_arm64=$binary ;;
+            esac
+          done
+          test -n "$linux_amd64"
+          test -n "$linux_arm64"
+          printf 'linux_amd64=%s\nlinux_arm64=%s\n' "$linux_amd64" "$linux_arm64" >> "$GITHUB_OUTPUT"
+          echo "Verified Go1.27.5 and platform identity in all six release binaries"
       # workflow#765: runtime truth-check via plugin verify-capabilities.
       - name: Verify capabilities (runtime truth-check)
+        env:
+          VERIFIED_LINUX_AMD64: ${{ steps.verify_toolchains.outputs.linux_amd64 }}
+          VERIFIED_LINUX_ARM64: ${{ steps.verify_toolchains.outputs.linux_arm64 }}
         shell: bash
         run: |
           set -euo pipefail
           RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
           BIN=$(jq -er --arg arch "$RUNNER_ARCH" \
-            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and (.name|startswith("workflow-plugin-crm")))]
+            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and .name=="workflow-plugin-crm" and .extra.ID=="workflow-plugin-crm")]
              | if length == 1 then .[0].path else error("Expected exactly one matching Linux binary") end' \
             dist/artifacts.json)
+          case "$RUNNER_ARCH" in
+            amd64) expected="$VERIFIED_LINUX_AMD64" ;;
+            arm64) expected="$VERIFIED_LINUX_ARM64" ;;
+            *) exit 1 ;;
+          esac
+          test -n "$expected"
+          test "$BIN" = "$expected"
           if [ ! -f "$BIN" ] || [ ! -s "$BIN" ] || [ ! -x "$BIN" ]; then
             echo "::error::Expected a nonempty executable linux/$RUNNER_ARCH binary: $BIN"
             exit 1
