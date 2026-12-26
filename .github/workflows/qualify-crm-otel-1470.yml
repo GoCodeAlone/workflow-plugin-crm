@@ -163,7 +163,7 @@ jobs:
           github.com/apapsch/go-jsonmerge/v2 v2.0.0
           github.com/go-openapi/analysis v0.25.5
           github.com/go-openapi/jsonpointer v1.0.0
-          github.com/go-openapi/jsonreference v0.21.0
+          github.com/go-openapi/jsonreference v1.0.0
           github.com/go-openapi/loads v0.25.0
           github.com/go-openapi/runtime/server-middleware v0.30.0
           github.com/go-openapi/spec v0.22.9
