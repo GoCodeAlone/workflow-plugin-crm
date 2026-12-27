@@ -1,0 +1,120 @@
+# Temporary, artifact-only qualification. NEVER MERGE.
+name: Qualify CRM release coordinator (temporary)
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: >-
+      github.repository == 'GoCodeAlone/workflow-plugin-crm' &&
+      github.event.pull_request.draft == true &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'qualification/crm-v015-coordinator-darwin-arm64' &&
+      github.event.pull_request.base.sha == '5b851cd64fe3db92d06c35ca681a2dbde8416bc0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        with:
+          ref: 5b851cd64fe3db92d06c35ca681a2dbde8416bc0
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version: '1.27.5'
+          check-latest: false
+          cache: false
+      - name: Build exact credential-free coordinator artifact
+        shell: bash
+        env:
+          BASE: 5b851cd64fe3db92d06c35ca681a2dbde8416bc0
+          TREE: 67f1300ee96f21db9a3a80cfc5445bd54a44828c
+          SOURCE_BLOB: 150754136e5f02ec453425f322e3749f073e7500
+          SOURCE_SHA256: 9c42e8dcb60fb2a7ac2aba1b1b5420a1e422ceb30c05494f695c70bfcc1733b0
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoCodeAlone/workflow-plugin-crm
+          test "$GITHUB_EVENT_NAME" = pull_request
+          test "$GITHUB_BASE_REF" = main
+          test "$GITHUB_HEAD_REF" = qualification/crm-v015-coordinator-darwin-arm64
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
+          observed=$(git rev-parse HEAD)
+          test "$observed" = "$BASE"
+          observed=$(git rev-parse 'HEAD^{tree}')
+          test "$observed" = "$TREE"
+          observed=$(git status --porcelain=v1 --untracked-files=all)
+          test -z "$observed"
+          source=scripts/release-custody/main.go
+          record=$(git ls-tree HEAD -- "$source")
+          test "$record" = "$(printf '100644 blob %s\t%s' "$SOURCE_BLOB" "$source")"
+          [[ -f "$source" && ! -L "$source" ]] || exit 1
+          test "$(realpath -- "$source")" = "$(pwd -P)/$source"
+          observed=$(git hash-object --no-filters "$source")
+          test "$observed" = "$SOURCE_BLOB"
+          printf '%s  %s\n' "$SOURCE_SHA256" "$source" | sha256sum --check --strict
+          umask 077
+          scratch=$(mktemp -d "${RUNNER_TEMP}/crm-coordinator-build.XXXXXX")
+          trap 'rm -rf -- "$scratch"' EXIT
+          out="$RUNNER_TEMP/crm-coordinator-receipt"
+          test ! -e "$out" && test ! -L "$out"
+          mkdir -m 0700 "$out" "$scratch/home" "$scratch/gocache" "$scratch/gotmp" "$scratch/gopath" "$scratch/modcache"
+          cp -- "$source" "$scratch/main.go"
+          cmp -- "$source" "$scratch/main.go"
+          bounded() {
+            test "$(du -sk "$scratch" | cut -f1)" -le 524288
+            test "$(df -Pk "$RUNNER_TEMP" | awk 'END {print $4}')" -ge 2097152
+          }
+          go_bin=$(realpath -- "$(command -v go)")
+          [[ -f "$go_bin" && -x "$go_bin" ]] || exit 1
+          go_isolated() {
+            env -i PATH="$(dirname "$go_bin"):/usr/bin:/bin" LC_ALL=C LANG=C HOME="$scratch/home" \
+              TMPDIR="$scratch/gotmp" GOTMPDIR="$scratch/gotmp" GOENV=off GOAUTH=off GOWORK=off GOTOOLCHAIN=local \
+              GO111MODULE=off GOTELEMETRY=off GOPROXY=off GOSUMDB=off GOVCS='*:off' GOFLAGS= GOMAXPROCS=2 \
+              GOPATH="$scratch/gopath" GOMODCACHE="$scratch/modcache" GOCACHE="$scratch/gocache" \
+              CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+              timeout --kill-after=5s 240s "$go_bin" "$@"
+          }
+          observed=$(go_isolated env GOVERSION)
+          test "$observed" = go1.27.5
+          bounded
+          cd "$scratch"
+          # No module initialization, dependencies, repository scripts or execution.
+          go_isolated build -trimpath -buildvcs=false -o "$out/coordinator" main.go
+          bounded
+          [[ -f "$out/coordinator" && -s "$out/coordinator" && ! -L "$out/coordinator" ]] || exit 1
+          test "$(wc -c < "$out/coordinator")" -le 16777216
+          file --brief "$out/coordinator" | grep -E '^Mach-O 64-bit arm64 executable'
+          cd "$out"
+          go_isolated version -m coordinator > buildinfo.txt
+          test "$(head -1 buildinfo.txt)" = 'coordinator: go1.27.5'
+          awk -F '\t' '
+            $2=="path" {p++; if(NF==3 && $3=="command-line-arguments") pv++}
+            $2=="build" && $3~/^GOOS=/ {o++; if(NF==3 && $3=="GOOS=darwin") ov++}
+            $2=="build" && $3~/^GOARCH=/ {a++; if(NF==3 && $3=="GOARCH=arm64") av++}
+            $2=="build" && $3~/^CGO_ENABLED=/ {c++; if(NF==3 && $3=="CGO_ENABLED=0") cv++}
+            $2=="build" && $3~/^-trimpath=/ {t++; if(NF==3 && $3=="-trimpath=true") tv++}
+            END {exit !(p==1 && pv==1 && o==1 && ov==1 && a==1 && av==1 && c==1 && cv==1 && t==1 && tv==1)}
+          ' buildinfo.txt
+          cmp -- "$GITHUB_WORKSPACE/$source" "$scratch/main.go"
+          observed=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
+          test "$observed" = "$BASE"
+          observed=$(git -C "$GITHUB_WORKSPACE" status --porcelain=v1 --untracked-files=all)
+          test -z "$observed"
+          printf '%s\n' "repository=$GITHUB_REPOSITORY" "base=$BASE" "tree=$TREE" "source=$source" \
+            "source_blob=$SOURCE_BLOB" "source_sha256=$SOURCE_SHA256" "pr_head=$PR_HEAD" "workflow_sha=$WORKFLOW_SHA" \
+            "run=$GITHUB_RUN_ID" "attempt=$GITHUB_RUN_ATTEMPT" 'go=1.27.5' 'platform=darwin/arm64' > receipt.txt
+          sha256sum coordinator buildinfo.txt receipt.txt > checksums.txt
+          sha256sum --check --strict checksums.txt
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          test -z "$(find . -mindepth 1 ! -type f -print -quit)"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: crm-coordinator-darwin-arm64-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/crm-coordinator-receipt/
+          if-no-files-found: error
+          retention-days: 3
