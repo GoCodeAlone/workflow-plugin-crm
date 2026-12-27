@@ -557,7 +557,7 @@ func TestGuardGating(t *testing.T) {
 	capability := releaseStep(t, "      - name: Verify capabilities (runtime truth-check)")
 	unique(t, capability, "          VERIFIED_LINUX_AMD64: ${{ steps.verify_toolchains.outputs.linux_amd64 }}")
 	unique(t, capability, "          VERIFIED_LINUX_ARM64: ${{ steps.verify_toolchains.outputs.linux_arm64 }}")
-	publish := releaseStep(t, "      - name: Publish GitHub release")
+	publish := releaseStep(t, "      - name: Qualify exact uploaded draft and write receipt")
 	unique(t, publish, "        if: ${{ success() }}")
 	for _, line := range publish {
 		if strings.HasPrefix(line, "        continue-on-error:") {
@@ -572,11 +572,16 @@ func TestReleasePhaseOrder(t *testing.T) {
 		"      - name: Verify exact Go toolchain",
 		"      - name: Install wfctl v0.63.2",
 		"      - name: Validate plugin contract for publish (pre-build)",
+		"      - name: Verify pristine tracked release source",
 		"      - uses: goreleaser/goreleaser-action@v7",
+		"      - name: Verify only canonical manifest stamp changed",
 		"      - name: Verify all release binary Go toolchains",
 		"      - name: Verify capabilities (runtime truth-check)",
 		"      - name: Verify shipped plugin.json carries tag (post-build)",
-		"      - name: Publish GitHub release",
+		"      - name: Verify exact packaged archive custody",
+		"      - name: Capture exact generated release asset custody",
+		"      - name: Qualify exact uploaded draft and write receipt",
+		"      - name: Upload exact draft custody receipt",
 	} {
 		index := unique(t, job, marker)
 		if index <= last {

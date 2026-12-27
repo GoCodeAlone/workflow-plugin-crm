@@ -46,6 +46,16 @@ jobs:
           install -m 0755 "$work_dir/wfctl" "${RUNNER_TEMP}/wfctl-bin/wfctl"
       - name: Validate plugin contract for publish (pre-build)
         run: "${{ runner.temp }}/wfctl-bin/wfctl plugin validate-contract --for-publish --tag ${{ github.ref_name }} ."
+      - name: Verify pristine tracked release source
+        shell: bash
+        run: |
+          set -euo pipefail
+          observed=$(git rev-parse HEAD)
+          test "$observed" = "$GITHUB_SHA"
+          tracked=$(git status --porcelain=v1 --untracked-files=all)
+          test -z "$tracked"
+          flags=$(git ls-files -v)
+          while IFS= read -r row; do [[ "$row" != [a-z]* && "$row" != S\ * ]] || exit 1; done <<< "$flags"
       - uses: goreleaser/goreleaser-action@v7
         with:
           distribution: goreleaser
@@ -53,6 +63,27 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Verify only canonical manifest stamp changed
+        shell: bash
+        run: |
+          set -euo pipefail
+          observed=$(git rev-parse HEAD)
+          test "$observed" = "$GITHUB_SHA"
+          git diff --cached --quiet HEAD --
+          paths=$(git diff --name-only HEAD --)
+          if [[ -n "$paths" && "$paths" != plugin.json ]]; then exit 1; fi
+          [[ -f plugin.json && ! -L plugin.json ]] || exit 1
+          tracked_mode=$(git ls-files --stage -- plugin.json | cut -d ' ' -f 1)
+          test "$tracked_mode" = 100644
+          expected=$(mktemp "${RUNNER_TEMP}/crm-stamp.XXXXXX")
+          trap 'rm -f -- "$expected"' EXIT
+          git show HEAD:plugin.json | sed -e 's/"version": ".*"/"version": "'"${GITHUB_REF_NAME#v}"'"/' -e 's|/releases/download/v[0-9][^/]*/|/releases/download/'"$GITHUB_REF_NAME"'/|g' > "$expected"
+          cmp -s "$expected" plugin.json
+          git diff --quiet HEAD -- go.mod go.sum
+          flags=$(git ls-files -v)
+          while IFS= read -r row; do [[ "$row" != [a-z]* && "$row" != S\ * ]] || exit 1; done <<< "$flags"
+          untracked=$(git ls-files --others --exclude-standard)
+          test -z "$untracked"
       - name: Verify all release binary Go toolchains
         id: verify_toolchains
         shell: bash
@@ -223,11 +254,13 @@ jobs:
           test "$(wc -l < dist/checksums.txt)" = 6
           test "$(jq length <<< "$custody")" = 7
           printf 'assets=%s\n' "$custody" >> "$GITHUB_OUTPUT"
-      - name: Publish GitHub release
+      - name: Qualify exact uploaded draft and write receipt
         if: ${{ success() }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
           EXPECTED_ASSET_CUSTODY: ${{ steps.asset-custody.outputs.assets }}
         run: |
           set -euo pipefail
@@ -235,6 +268,17 @@ jobs:
             echo 'Invalid release source or missing generated asset receipt' >&2
             exit 1
           fi
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = "refs/tags/$GITHUB_REF_NAME"
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ ]]
+          test "$WORKFLOW_SHA" = "$GITHUB_SHA"
+          test "$WORKFLOW_REF" = "$GITHUB_REPOSITORY/.github/workflows/release.yml@refs/tags/$GITHUB_REF_NAME"
+          observed=$(git rev-parse HEAD)
+          test "$observed" = "$GITHUB_SHA"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          workflow_blob=$(git hash-object --no-filters .github/workflows/release.yml)
+          [[ "$tree" =~ ^[0-9a-f]{40}$ && "$workflow_blob" =~ ^[0-9a-f]{40}$ ]]
           verify_source() {
             local ref object kind sha metadata i commit
             ref="$(gh api --method GET "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" 2>/dev/null)" || return 1
@@ -271,26 +315,11 @@ jobs:
               ($expected | all(.[]; (.size | type == "number" and . > 0 and . == floor) and (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$")))) and
               (.id | type == "number" and . > 0 and . == floor and . <= 9007199254740991) and
               .tag_name == $tag and .prerelease == false and
-              (if $phase == "draft" then
-                 .draft == true and (if $id == "" then true else .id == ($id | tonumber) end)
-               else
-                 .draft == false and .immutable == true and (.id == ($id | tonumber)) and
-                 (.published_at | type == "string" and length > 0) end) and
-              (.assets | type == "array" and length == 7 and all(.[]; .state == "uploaded")) and
+              ($phase == "draft" and .draft == true and (if $id == "" then true else .id == ($id | tonumber) end)) and
+              (.assets | type == "array" and length == 7 and all(.[]; .state == "uploaded" and (.id | type == "number" and . > 0 and . == floor and . <= 9007199254740991)) and ([.[].id] | unique | length) == 7) and
               (.assets | map({name,size,digest}) | sort_by(.name)) == $expected)
             ' <<< "$metadata" >/dev/null 2>&1
           }
-          verify_policy() {
-            local policy
-            policy="$(gh api --method GET -H 'X-GitHub-Api-Version: 2026-03-10' "repos/$GITHUB_REPOSITORY/immutable-releases" 2>/dev/null)" &&
-              jq -es 'length == 1 and .[0].enabled == true' <<< "$policy" >/dev/null 2>&1
-          }
-          # The existing release token must verify the actual repository policy.
-          # An unavailable admin-read result is a HOLD, never a publish fallback.
-          if ! verify_policy; then
-            echo 'Release immutability disabled or unverifiable; publication refused' >&2
-            exit 1
-          fi
           if ! verify_source; then
             echo 'Release tag does not resolve to the exact signed source; publication refused' >&2
             exit 1
@@ -308,14 +337,11 @@ jobs:
           fi
           draft_id=$(jq -er '.id | tostring' <<< "$draft")
           [[ "$draft_id" =~ ^[1-9][0-9]*$ ]]
-          # Edit only the verified draft identity, with the existing release
-          # authority. Publication requires exclusive authorized draft writer
-          # custody for this tag: do not run while another authorized writer
-          # may edit the draft. Workflow concurrency only serializes this
-          # workflow's same-ref runs. GitHub has no atomic asset CAS; the
-          # exact last direct-ID read and immutable readback are mandatory.
-          if ! verify_policy || ! verify_source; then
-            echo 'Immutable policy or exact signed tag changed after draft verification; publication refused' >&2
+          # This workflow is draft-only. The existing external coordinator
+          # independently verifies policy and exact custody before a separately
+          # approved publish. Do not PATCH or notify any registry here.
+          if ! verify_source; then
+            echo 'Exact signed source changed after draft verification; refusal' >&2
             exit 1
           fi
           if ! current_draft="$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/$draft_id" 2>/dev/null)" ||
@@ -323,32 +349,31 @@ jobs:
             echo 'Exact draft ID or asset custody changed before publication; publication refused' >&2
             exit 1
           fi
-          if ! gh api --method PATCH -F draft=false "repos/$GITHUB_REPOSITORY/releases/$draft_id" >/dev/null 2>&1; then
-            echo 'Exact draft publication failed; release qualification refused' >&2
-            exit 1
-          fi
-          if ! verify_source || ! published="$(gh api --method GET "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" 2>/dev/null)" || ! verify_release published "$published" "$draft_id"; then
-            echo 'Published release is not immutable or asset custody differs from qualified output; release qualification refused' >&2
-            exit 1
-          fi
-          printf 'Verified immutable release %s (ID %s) and exact seven generated assets\n' "$GITHUB_REF_NAME" "$draft_id"
-
-  notify-workflow-registry:
-    name: Notify workflow-registry
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    needs: release
-    if: >-
-      !github.event.deleted
-      && !contains(github.ref_name, '-')
-      && github.repository == 'GoCodeAlone/workflow-plugin-crm'
-    steps:
-      - name: Trigger registry manifest sync
-        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697  # v4
+          uploaded=$(jq -ce '.assets | map({name,size,digest,id,state}) | sort_by(.name)' <<< "$current_draft")
+          listed=$(jq -ce '.assets | map({name,size,digest,id,state}) | sort_by(.name)' <<< "$draft")
+          test "$uploaded" = "$listed"
+          receipt_dir="$RUNNER_TEMP/crm-draft-receipt-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          test ! -e "$receipt_dir" && test ! -L "$receipt_dir"
+          umask 077
+          mkdir -m 0700 "$receipt_dir"
+          cp -- dist/checksums.txt "$receipt_dir/checksums.txt"
+          checksums_hash=$(sha256sum "$receipt_dir/checksums.txt")
+          jq -e --arg digest "sha256:${checksums_hash%% *}" '
+            [.[] | select(.name == "checksums.txt") | .digest] == [$digest]
+          ' <<< "$EXPECTED_ASSET_CUSTODY" >/dev/null
+          jq -n --arg repo "$GITHUB_REPOSITORY" --arg tag "$GITHUB_REF_NAME" --arg commit "$GITHUB_SHA" \
+            --arg tree "$tree" --arg workflow_blob "$workflow_blob" --arg workflow_ref "$WORKFLOW_REF" \
+            --argjson run "$GITHUB_RUN_ID" --argjson attempt "$GITHUB_RUN_ATTEMPT" \
+            --argjson draft_id "$draft_id" --argjson assets "$uploaded" \
+            '{schema:"crm-draft-custody.v2",repository:$repo,tag:$tag,commit:$commit,tree:$tree,workflow_blob:$workflow_blob,workflow_ref:$workflow_ref,run:$run,attempt:$attempt,draft_id:$draft_id,assets:$assets}' > "$receipt_dir/receipt.json"
+          (cd "$receipt_dir" && sha256sum receipt.json checksums.txt > receipt.sha256 &&
+            sha256sum --check --strict receipt.sha256 &&
+            test "$(find . -maxdepth 1 -type f | wc -l)" -eq 3)
+          printf 'Qualified draft ID %s with exact seven uploaded assets; no publication performed\n' "$draft_id"
+      - name: Upload exact draft custody receipt
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          token: ${{ secrets.repo_dispatch_token }}
-          repository: GoCodeAlone/workflow-registry
-          event-type: plugin-release
-          client-payload: |-
-            {"plugin": "crm", "tag": "${{ github.ref_name }}"}
+          name: crm-draft-receipt-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/crm-draft-receipt-${{ github.run_id }}-${{ github.run_attempt }}/
+          if-no-files-found: error
+          retention-days: 3

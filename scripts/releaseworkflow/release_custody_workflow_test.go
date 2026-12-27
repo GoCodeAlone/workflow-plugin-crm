@@ -45,7 +45,8 @@ func releaseCustodySteps(t *testing.T) (string, string) {
 		"      - name: Verify shipped plugin.json carries tag (post-build)",
 		"      - name: Verify exact packaged archive custody",
 		"      - name: Capture exact generated release asset custody",
-		"      - name: Publish GitHub release",
+		"      - name: Qualify exact uploaded draft and write receipt",
+		"      - name: Upload exact draft custody receipt",
 	} {
 		if strings.Count(workflow, marker) != 1 || strings.Index(workflow, marker) <= last {
 			t.Fatal("missing, repeated or reordered custody phase", marker)
@@ -54,10 +55,10 @@ func releaseCustodySteps(t *testing.T) (string, string) {
 	}
 	_, capStep, _ := strings.Cut(workflow, "      - name: Capture exact generated release asset custody\n")
 	capStep, _, _ = strings.Cut(capStep, "\n      - ")
-	_, publishStep, _ := strings.Cut(workflow, "      - name: Publish GitHub release\n")
-	publishStep, notify, _ := strings.Cut(publishStep, "\n  notify-workflow-registry:")
-	if !strings.Contains(notify, "    needs: release\n") || !strings.Contains(notify, "      - name: Trigger registry manifest sync\n") {
-		t.Fatal("registry notification must depend on qualified release job")
+	_, publishStep, _ := strings.Cut(workflow, "      - name: Qualify exact uploaded draft and write receipt\n")
+	publishStep, _, _ = strings.Cut(publishStep, "\n      - name: Upload exact draft custody receipt")
+	if strings.Contains(workflow, "--method PATCH") || strings.Contains(workflow, "repository-dispatch") || strings.Contains(workflow, "immutable-releases") {
+		t.Fatal("hosted draft workflow has forbidden publication or admin authority")
 	}
 	if !strings.Contains(capStep, "        id: asset-custody\n") ||
 		strings.Contains(capStep, "        if:") || strings.Contains(capStep, "        continue-on-error:") ||
@@ -67,7 +68,7 @@ func releaseCustodySteps(t *testing.T) (string, string) {
 		strings.Contains(publishStep, "        continue-on-error:") {
 		t.Fatal("missing mandatory same-job custody and publish authority")
 	}
-	return runStep(t, "Capture exact generated release asset custody"), runStep(t, "Publish GitHub release")
+	return runStep(t, "Capture exact generated release asset custody"), runStep(t, "Qualify exact uploaded draft and write receipt")
 }
 
 func custodyFixture(t *testing.T) string {
@@ -86,7 +87,7 @@ func custodyFixture(t *testing.T) string {
 	// Never resolve or link gh: the only permitted gh is each fixture's
 	// explicitly created synthetic stub. Missing/nonexecuting stubs cannot
 	// fall back to an authenticated machine's ambient PATH.
-	for _, name := range []string{"bash", "jq", "sha256sum", "wc", "grep", "tar", "gzip", "sort", "realpath"} {
+	for _, name := range []string{"bash", "jq", "sha256sum", "wc", "grep", "tar", "gzip", "sort", "realpath", "cp", "mkdir", "find"} {
 		found, err := exec.LookPath(name)
 		if err != nil {
 			t.Fatalf("required fixture tool %s: %v", name, err)
@@ -214,17 +215,17 @@ func TestReleaseAssetCustodyGatesGeneratedBytes(t *testing.T) {
 	}
 }
 
-func TestReleaseAssetCustodyRejectsUnqualifiedPublicRelease(t *testing.T) {
+func TestReleaseAssetCustodyRejectsUnqualifiedDraft(t *testing.T) {
 	_, publish := releaseCustodySteps(t)
 	var cases []string
-	cases = append(cases, "exact", "annotated", "branch-collision", "branch-only", "foreign-ref", "annotated-wrong-object", "annotated-cycle", "drift-before-patch", "patch-failure", "policy-disabled", "policy-denied", "policy-drift-before-patch", "policy-malformed", "policy-missing", "policy-multiple")
+	cases = append(cases, "exact", "annotated", "branch-collision", "branch-only", "foreign-ref", "annotated-wrong-object", "annotated-cycle", "drift-before-patch")
 	for _, k := range []string{"wrong-tag", "wrong-commit", "unsigned-commit", "missing-asset", "extra-asset", "duplicate-asset", "wrong-digest", "wrong-size", "not-uploaded", "missing-digest", "prerelease", "missing-prerelease", "invalid-json", "multiple-json", "api-failure", "wrong-id"} {
-		cases = append(cases, "pre-"+k, "post-"+k)
+		cases = append(cases, "pre-"+k)
 	}
-	for _, k := range []string{"wrong-id", "wrong-tag", "wrong-digest", "wrong-size", "missing-asset", "non-draft", "api-failure", "invalid-json"} {
+	for _, k := range []string{"wrong-id", "wrong-tag", "wrong-digest", "wrong-size", "missing-asset", "asset-id", "non-draft", "api-failure", "invalid-json"} {
 		cases = append(cases, "final-draft-"+k)
 	}
-	cases = append(cases, "pre-non-draft", "pre-missing-release", "pre-duplicate-tag", "pre-no-receipt", "pre-malformed-receipt", "pre-missing-receipt-asset", "post-draft", "post-mutable", "post-missing-immutable", "post-missing-published-at")
+	cases = append(cases, "pre-non-draft", "pre-missing-release", "pre-duplicate-tag", "pre-no-receipt", "pre-malformed-receipt", "pre-missing-receipt-asset")
 	for _, kind := range cases {
 		t.Run(kind, func(t *testing.T) {
 			dir := custodyFixture(t)
@@ -232,8 +233,8 @@ func TestReleaseAssetCustodyRejectsUnqualifiedPublicRelease(t *testing.T) {
 			receipt, _ := json.Marshal(want)
 			makeRelease := func(draft bool) map[string]any {
 				assets := []map[string]any{}
-				for _, a := range want {
-					assets = append(assets, map[string]any{"name": a.Name, "size": a.Size, "digest": a.Digest, "state": "uploaded"})
+				for i, a := range want {
+					assets = append(assets, map[string]any{"name": a.Name, "size": a.Size, "digest": a.Digest, "id": i + 100, "state": "uploaded"})
 				}
 				r := map[string]any{"id": 12345, "tag_name": custodyTag, "draft": draft, "immutable": !draft, "prerelease": false, "assets": assets}
 				if !draft {
@@ -265,6 +266,8 @@ func TestReleaseAssetCustodyRejectsUnqualifiedPublicRelease(t *testing.T) {
 					assets[1]["digest"] = "sha256:" + strings.Repeat("b", 64)
 				case "wrong-size":
 					assets[1]["size"] = 1000
+				case "asset-id":
+					assets[1]["id"] = 900
 				case "not-uploaded":
 					assets[1]["state"] = "new"
 				case "missing-digest":
@@ -342,19 +345,6 @@ func TestReleaseAssetCustodyRejectsUnqualifiedPublicRelease(t *testing.T) {
 set -euo pipefail
 [[ "$1" == api && "$2" == --method ]]
 case "$3:${@: -1}" in
-  GET:repos/GoCodeAlone/workflow-plugin-crm/immutable-releases)
-    echo policy >> "$CALLS"
-    [[ "$MODE" != policy-denied ]] || exit 9
-    case "$MODE" in
-      policy-malformed) printf '%s\n' '{"enabled":"true"}'; exit 0 ;;
-      policy-missing) printf '%s\n' '{}'; exit 0 ;;
-      policy-multiple) printf '%s\n' '{"enabled":false}' '{"enabled":true}'; exit 0 ;;
-    esac
-    if [[ "$MODE" == policy-disabled ]] || { [[ "$MODE" == policy-drift-before-patch ]] && grep -Fxq draft "$CALLS"; }; then
-      printf '%s\n' '{"enabled":false}'
-    else
-      printf '%s\n' '{"enabled":true}'
-    fi ;;
   GET:repos/GoCodeAlone/workflow-plugin-crm/git/ref/tags/v0.1.5)
     echo ref >> "$CALLS"
     if [[ "$MODE" == branch-only ]]; then
@@ -389,39 +379,53 @@ case "$3:${@: -1}" in
     [[ "$*" == 'api --method GET repos/GoCodeAlone/workflow-plugin-crm/releases/12345' ]]
     echo final-draft >> "$CALLS"; [[ "$MODE" != final-draft-api-failure ]] || exit 9
     printf '%s\n' "$CURRENT_DRAFT_JSON" ;;
-  PATCH:repos/GoCodeAlone/workflow-plugin-crm/releases/12345)
-    [[ "$*" == 'api --method PATCH -F draft=false repos/GoCodeAlone/workflow-plugin-crm/releases/12345' ]]
-    echo patch >> "$CALLS"; [[ "$MODE" != patch-failure ]] || exit 9 ;;
-  GET:repos/GoCodeAlone/workflow-plugin-crm/releases/tags/v0.1.5)
-    echo published >> "$CALLS"; [[ "$MODE" != post-api-failure ]] || exit 9
-    printf '%s\n' "$RELEASE_JSON" ;;
+  PATCH:*) echo patch >> "$CALLS"; exit 99 ;;
   *) exit 97 ;;
 esac
 `
 			if err := os.WriteFile(filepath.Join(dir, "bin", "gh"), []byte(stub), 0700); err != nil {
 				t.Fatal(err)
 			}
-			out, err := runCustodyShell(t, dir, publish, "EXPECTED_ASSET_CUSTODY="+string(receipt), "DRAFT_JSON="+string(dr), "CURRENT_DRAFT_JSON="+string(current), "RELEASE_JSON="+string(rel), "PRE_COMMIT_JSON="+string(pre), "POST_COMMIT_JSON="+string(post), "CALLS="+calls, "MODE="+kind)
+			gitStub := "#!/bin/sh\ncase \"$*\" in\n  'rev-parse HEAD') echo " + custodySHA + " ;;\n  \"rev-parse HEAD^{tree}\") echo 0123456789abcdef0123456789abcdef01234567 ;;\n  'hash-object --no-filters .github/workflows/release.yml') echo 0123456789abcdef0123456789abcdef01234567 ;;\n  *) exit 99 ;;\nesac\n"
+			if err := os.WriteFile(filepath.Join(dir, "bin", "git"), []byte(gitStub), 0700); err != nil {
+				t.Fatal(err)
+			}
+			out, err := runCustodyShell(t, dir, publish, "EXPECTED_ASSET_CUSTODY="+string(receipt), "DRAFT_JSON="+string(dr), "CURRENT_DRAFT_JSON="+string(current), "RELEASE_JSON="+string(rel), "PRE_COMMIT_JSON="+string(pre), "POST_COMMIT_JSON="+string(post), "CALLS="+calls, "MODE="+kind, "GITHUB_EVENT_NAME=push", "GITHUB_REF=refs/tags/"+custodyTag, "GITHUB_RUN_ID=123", "GITHUB_RUN_ATTEMPT=1", "WORKFLOW_SHA="+custodySHA, "WORKFLOW_REF="+custodyRepo+"/.github/workflows/release.yml@refs/tags/"+custodyTag, "RUNNER_TEMP="+dir)
 			if (kind == "exact" || kind == "annotated" || kind == "branch-collision") != (err == nil) {
 				t.Fatalf("kind %s: %v %s", kind, err, out)
 			}
 			b, _ := os.ReadFile(calls)
-			got := strings.Count(string(b), "patch\n")
-			wantPatch := 0
-			if kind == "exact" || kind == "annotated" || kind == "branch-collision" || kind == "patch-failure" || strings.HasPrefix(kind, "post-") {
-				wantPatch = 1
+			if strings.Contains(string(b), "patch\n") {
+				t.Fatal("hosted workflow attempted PATCH")
 			}
-			if got != wantPatch {
-				t.Fatalf("unexpected publish calls for %s: got %d want %d, log %q", kind, got, wantPatch, b)
+			good := kind == "exact" || kind == "annotated" || kind == "branch-collision"
+			receiptPath := filepath.Join(dir, "crm-draft-receipt-123-1", "receipt.json")
+			if good {
+				data, readErr := os.ReadFile(receiptPath)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				var actual struct {
+					Schema  string
+					DraftID int `json:"draft_id"`
+					Assets  []releaseAssetCustody
+				}
+				if e := json.Unmarshal(data, &actual); e != nil || actual.Schema != "crm-draft-custody.v2" || actual.DraftID != 12345 || len(actual.Assets) != 7 {
+					t.Fatalf("invalid exact receipt: %v", e)
+				}
+			} else {
+				if _, e := os.Stat(receiptPath); !os.IsNotExist(e) {
+					t.Fatalf("refusal emitted receipt: %v", e)
+				}
 			}
-			if (kind == "exact" || kind == "branch-collision") && string(b) != "policy\nref\ncommit\ndraft\npolicy\nref\ncommit\nfinal-draft\npatch\nref\ncommit\npublished\n" {
-				t.Fatalf("wrong release custody sequence %q", b)
+			if (kind == "exact" || kind == "branch-collision") && string(b) != "ref\ncommit\ndraft\nref\ncommit\nfinal-draft\n" {
+				t.Fatalf("wrong draft custody sequence %q", b)
 			}
-			if kind == "annotated" && string(b) != "policy\nref\npeel\ncommit\ndraft\npolicy\nref\npeel\ncommit\nfinal-draft\npatch\nref\npeel\ncommit\npublished\n" {
-				t.Fatalf("wrong annotated release custody sequence %q", b)
+			if kind == "annotated" && string(b) != "ref\npeel\ncommit\ndraft\nref\npeel\ncommit\nfinal-draft\n" {
+				t.Fatalf("wrong annotated draft sequence %q", b)
 			}
-			if strings.HasPrefix(kind, "final-draft-") && string(b) != "policy\nref\ncommit\ndraft\npolicy\nref\ncommit\nfinal-draft\n" {
-				t.Fatalf("last draft drift must refuse exactly before PATCH: %q", b)
+			if strings.HasPrefix(kind, "final-draft-") && string(b) != "ref\ncommit\ndraft\nref\ncommit\nfinal-draft\n" {
+				t.Fatalf("final draft drift %q", b)
 			}
 			if kind == "annotated-cycle" && strings.Count(string(b), "peel\n") != 4 {
 				t.Fatalf("annotation peel not bounded: %q", b)
@@ -672,6 +676,99 @@ func TestReleasePackagedArchiveCustody(t *testing.T) {
 			out, err := runCustodyShell(t, dir, step)
 			if (mode == "exact") != (err == nil) {
 				t.Fatalf("archive custody %s: %v %s", mode, err, out)
+			}
+		})
+	}
+}
+
+func TestReleaseTrackedSourceCustody(t *testing.T) {
+	pre := runStep(t, "Verify pristine tracked release source")
+	post := runStep(t, "Verify only canonical manifest stamp changed")
+	for _, mode := range []string{"exact", "pre-dirty", "pre-untracked", "pre-hidden", "post-dirty-module", "post-dirty-source", "post-wrong-stamp", "post-extra-change", "post-staged", "post-unchanged"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := custodyFixture(t)
+			for _, name := range []string{"git", "sed", "cut", "mktemp", "cmp", "rm"} {
+				tool, e := exec.LookPath(name)
+				if e != nil {
+					t.Fatal(e)
+				}
+				tool, e = filepath.EvalSymlinks(tool)
+				if e != nil || !filepath.IsAbs(tool) {
+					t.Fatal("unsafe tool")
+				}
+				info, e := os.Lstat(tool)
+				if e != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0111 == 0 {
+					t.Fatal("unsafe tool")
+				}
+				if e = os.Symlink(tool, filepath.Join(dir, "bin", name)); e != nil {
+					t.Fatal(e)
+				}
+			}
+			git := func(args ...string) string {
+				t.Helper()
+				c := exec.Command(filepath.Join(dir, "bin", "git"), args...)
+				c.Dir = dir
+				c.Env = []string{"PATH=" + filepath.Join(dir, "bin"), "HOME=" + dir, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_AUTHOR_NAME=Fixture", "GIT_AUTHOR_EMAIL=fixture@example.invalid", "GIT_COMMITTER_NAME=Fixture", "GIT_COMMITTER_EMAIL=fixture@example.invalid"}
+				b, e := c.CombinedOutput()
+				if e != nil {
+					t.Fatalf("local fixture git: %v %s", e, b)
+				}
+				return strings.TrimSpace(string(b))
+			}
+			write := func(name, body string) {
+				t.Helper()
+				if e := os.WriteFile(filepath.Join(dir, name), []byte(body), 0600); e != nil {
+					t.Fatal(e)
+				}
+			}
+			git("init", "-q")
+			write(".gitignore", "bin/\ndist/\n")
+			write("plugin.json", `{"name": "workflow-plugin-crm", "version": "0.1.4"}`+"\n")
+			write("go.mod", "module fixture\n")
+			write("go.sum", "fixture\n")
+			write("source.go", "package fixture\n")
+			git("add", ".")
+			git("-c", "commit.gpgSign=false", "commit", "-qm", "fixture")
+			sha := git("rev-parse", "HEAD")
+			env := []string{"GITHUB_SHA=" + sha, "RUNNER_TEMP=" + dir, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"}
+			switch mode {
+			case "pre-dirty":
+				write("source.go", "dirty")
+			case "pre-untracked":
+				write("extra.go", "package extra")
+			case "pre-hidden":
+				git("update-index", "--assume-unchanged", "source.go")
+			}
+			b, e := runCustodyShell(t, dir, pre, env...)
+			if strings.HasPrefix(mode, "pre-") {
+				if e == nil {
+					t.Fatal("dirty prebuild accepted")
+				}
+				return
+			}
+			if e != nil {
+				t.Fatalf("clean prebuild refused %v %s", e, b)
+			}
+			// Use a separate temp outside the source checkout so owned guard scratch is not untracked.
+			env[1] = "RUNNER_TEMP=" + t.TempDir()
+			if mode != "post-unchanged" {
+				write("plugin.json", `{"name": "workflow-plugin-crm", "version": "0.1.5"}`+"\n")
+			}
+			switch mode {
+			case "post-dirty-module":
+				write("go.sum", "different")
+			case "post-dirty-source":
+				write("source.go", "dirty")
+			case "post-wrong-stamp":
+				write("plugin.json", `{"name": "workflow-plugin-crm", "version": "0.1.6"}`+"\n")
+			case "post-extra-change":
+				write("extra.go", "package extra")
+			case "post-staged":
+				git("add", "plugin.json")
+			}
+			b, e = runCustodyShell(t, dir, post, env...)
+			if (e == nil) != (mode == "exact") {
+				t.Fatalf("source custody %v: %s", e, b)
 			}
 		})
 	}
