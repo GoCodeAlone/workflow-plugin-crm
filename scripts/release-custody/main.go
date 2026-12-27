@@ -175,7 +175,16 @@ func (g ghTransport) read(path string, limit int, binary bool) ([]byte, error) {
 		args = append(args, "--paginate", "--slurp")
 	}
 	if binary {
-		args = append(args, "-H", "Accept: application/octet-stream")
+		// Release assets require octet-stream; Actions artifact ZIP downloads
+		// use GitHub's default media type (octet-stream returns HTTP 415).
+		switch {
+		case strings.HasPrefix(path, "releases/assets/"):
+			args = append(args, "-H", "Accept: application/octet-stream")
+		case strings.HasPrefix(path, "actions/artifacts/") && strings.HasSuffix(path, "/zip"):
+			// Retain the default Accept header for the artifact redirect.
+		default:
+			return nil, fail("unexpected binary endpoint")
+		}
 	}
 	return g.call(limit, append(args, apiRoot+path)...)
 }
