@@ -1,4 +1,5 @@
-# Temporary, artifact-only qualification. NEVER MERGE.
+# Temporary, artifact-only qualification of the reviewed transport correction. NEVER MERGE.
+# The signed release base remains separate and unchanged; the binary source is the reviewed PR head.
 name: Qualify CRM release coordinator (temporary)
 on:
   pull_request:
@@ -19,7 +20,8 @@ jobs:
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
         with:
-          ref: 5b851cd64fe3db92d06c35ca681a2dbde8416bc0
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
         with:
@@ -31,8 +33,10 @@ jobs:
         env:
           BASE: 5b851cd64fe3db92d06c35ca681a2dbde8416bc0
           TREE: 67f1300ee96f21db9a3a80cfc5445bd54a44828c
-          SOURCE_BLOB: 150754136e5f02ec453425f322e3749f073e7500
-          SOURCE_SHA256: 9c42e8dcb60fb2a7ac2aba1b1b5420a1e422ceb30c05494f695c70bfcc1733b0
+          SOURCE_BLOB: 8f5551dd6b2f6f490f2215b6c8e85748535c65b8
+          SOURCE_SHA256: a82a80514ed429314c42e270d57afe1d8e31ead82823107f62ef099119cb802d
+          TEST_BLOB: 7aed665bb96d3097837d14b25560a1d58ec00a18
+          TEST_SHA256: d85fb79d7e65e252b48fee4eca729fe0dbf0414cc3c184369f2090a5434d2dd8
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
           WORKFLOW_SHA: ${{ github.workflow_sha }}
         run: |
@@ -44,9 +48,15 @@ jobs:
           test "$GITHUB_RUN_ATTEMPT" = 1
           [[ "$GITHUB_RUN_ID" =~ ^[1-9][0-9]*$ && "$PR_HEAD" =~ ^[0-9a-f]{40}$ && "$WORKFLOW_SHA" =~ ^[0-9a-f]{40}$ ]]
           observed=$(git rev-parse HEAD)
-          test "$observed" = "$BASE"
-          observed=$(git rev-parse 'HEAD^{tree}')
+          test "$observed" = "$PR_HEAD"
+          observed=$(git rev-parse "$BASE^{tree}")
           test "$observed" = "$TREE"
+          git merge-base --is-ancestor "$BASE" HEAD
+          head_tree=$(git rev-parse 'HEAD^{tree}')
+          [[ "$head_tree" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          changed=$(git diff --name-only "$BASE" HEAD -- | LC_ALL=C sort)
+          expected=$(printf '%s\n' .github/workflows/qualify-crm-coordinator.yml scripts/release-custody/main.go scripts/release-custody/main_test.go)
+          test "$changed" = "$expected"
           observed=$(git status --porcelain=v1 --untracked-files=all)
           test -z "$observed"
           source=scripts/release-custody/main.go
@@ -57,6 +67,11 @@ jobs:
           observed=$(git hash-object --no-filters "$source")
           test "$observed" = "$SOURCE_BLOB"
           printf '%s  %s\n' "$SOURCE_SHA256" "$source" | sha256sum --check --strict
+          test_source=scripts/release-custody/main_test.go
+          record=$(git ls-tree HEAD -- "$test_source")
+          test "$record" = "$(printf '100644 blob %s\t%s' "$TEST_BLOB" "$test_source")"
+          [[ -f "$test_source" && ! -L "$test_source" ]] || exit 1
+          printf '%s  %s\n' "$TEST_SHA256" "$test_source" | sha256sum --check --strict
           umask 077
           scratch=$(mktemp -d "${RUNNER_TEMP}/crm-coordinator-build.XXXXXX")
           trap 'rm -rf -- "$scratch"' EXIT
@@ -102,11 +117,13 @@ jobs:
           ' buildinfo.txt
           cmp -- "$GITHUB_WORKSPACE/$source" "$scratch/main.go"
           observed=$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)
-          test "$observed" = "$BASE"
+          test "$observed" = "$PR_HEAD"
+          printf '%s  %s\n' "$TEST_SHA256" "$GITHUB_WORKSPACE/$test_source" | sha256sum --check --strict
           observed=$(git -C "$GITHUB_WORKSPACE" status --porcelain=v1 --untracked-files=all)
           test -z "$observed"
           printf '%s\n' "repository=$GITHUB_REPOSITORY" "base=$BASE" "tree=$TREE" "source=$source" \
-            "source_blob=$SOURCE_BLOB" "source_sha256=$SOURCE_SHA256" "pr_head=$PR_HEAD" "workflow_sha=$WORKFLOW_SHA" \
+            "source_commit=$PR_HEAD" "source_tree=$head_tree" "source_blob=$SOURCE_BLOB" "source_sha256=$SOURCE_SHA256" \
+            "test_blob=$TEST_BLOB" "test_sha256=$TEST_SHA256" "pr_head=$PR_HEAD" "workflow_sha=$WORKFLOW_SHA" \
             "run=$GITHUB_RUN_ID" "attempt=$GITHUB_RUN_ATTEMPT" 'go=1.27.5' 'platform=darwin/arm64' > receipt.txt
           sha256sum coordinator buildinfo.txt receipt.txt > checksums.txt
           sha256sum --check --strict checksums.txt
