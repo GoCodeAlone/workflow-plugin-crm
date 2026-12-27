@@ -272,6 +272,8 @@ func TestExactReleaseCustody(t *testing.T) {
 				x.Assets[0].Size++
 			case "state":
 				x.Assets[0].State = "new"
+			case "asset-id":
+				x.Assets[0].ID += 100
 			case "missing":
 				x.Assets = x.Assets[1:]
 			case "duplicate":
@@ -661,7 +663,7 @@ func TestQualifiedBinaryRealNativeFixture(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	write("go.mod", "module github.com/GoCodeAlone/workflow-plugin-crm\n\ngo 1.27.2\n")
+	write("go.mod", "module github.com/GoCodeAlone/workflow-plugin-crm\n\ngo 1.26.4\n")
 	write("cmd/workflow-plugin-crm/main.go", "package main\nfunc main() {}\n")
 	run := func(exe string, args ...string) string {
 		t.Helper()
