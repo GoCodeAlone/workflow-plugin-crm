@@ -730,7 +730,7 @@ func TestGHExactHostAndArgumentCustody(t *testing.T) {
 	path := filepath.Join(dir, "gh")
 	capture := filepath.Join(dir, "argv")
 	t.Setenv("GH_ARGV_CAPTURE", capture)
-	if e := os.WriteFile(path, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GH_ARGV_CAPTURE\"\nprintf '%s\\n' \"$@\"\n"), 0700); e != nil {
+	if e := os.WriteFile(path, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$GH_ARGV_CAPTURE\"\nif [ \"${GH_FORCE_FAILURE:-0}\" = 1 ]; then exit 22; fi\nprintf '%s\\n' \"$@\"\n"), 0700); e != nil {
 		t.Fatal(e)
 	}
 	resolved, e := trustedGH(path)
@@ -743,6 +743,29 @@ func TestGHExactHostAndArgumentCustody(t *testing.T) {
 	want := "api\n--hostname\ngithub.com\n--method\nGET\n-H\nX-GitHub-Api-Version: 2026-03-10\n--paginate\n--slurp\n" + apiRoot + "releases?per_page=100\n"
 	if e != nil || string(b) != want {
 		t.Fatalf("wrong GET argv: %v", e)
+	}
+	// Actual GitHub Actions ZIP endpoints reject octet-stream (HTTP 415);
+	// release asset downloads require it. Preserve exact GET argv by class.
+	for _, row := range []struct{ path, want string }{
+		{"actions/artifacts/103/zip", "api\n--hostname\ngithub.com\n--method\nGET\n-H\nX-GitHub-Api-Version: 2026-03-10\n" + apiRoot + "actions/artifacts/103/zip\n"},
+		{"releases/assets/123", "api\n--hostname\ngithub.com\n--method\nGET\n-H\nX-GitHub-Api-Version: 2026-03-10\n-H\nAccept: application/octet-stream\n" + apiRoot + "releases/assets/123\n"},
+	} {
+		b, e = gh.read(row.path, maxMeta, true)
+		if e != nil || string(b) != row.want {
+			t.Fatalf("wrong binary GET argv: %v", e)
+		}
+		t.Setenv("GH_FORCE_FAILURE", "1")
+		if b, e = gh.read(row.path, maxMeta, true); e == nil || len(b) != 0 {
+			t.Fatal("binary endpoint failure accepted")
+		}
+		t.Setenv("GH_FORCE_FAILURE", "0")
+		got, e := os.ReadFile(capture)
+		if e != nil || string(got) != row.want {
+			t.Fatal("binary endpoint failure changed argv")
+		}
+	}
+	if _, e = gh.read("other/123", maxMeta, true); e == nil {
+		t.Fatal("unknown binary endpoint accepted")
 	}
 	// Capture PATCH argv by invoking exactly the same fake executable; it never
 	// performs a request. The command's output is discarded by publish().
